@@ -1,11 +1,18 @@
 """Directed offline checks. The independent Git ref is in a temp bare repo."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from email.message import Message
+from http.client import IncompleteRead
+import io
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 from unittest.mock import patch
 import zipfile
 
@@ -181,6 +188,105 @@ except custody.Closed:
             lab.unpack(archive, lab.OFFER, "0" * 64)
         with self.assertRaises(lab.Closed):
             lab.unpack(archive, lab.OFFER, lab.digest(archive.read_bytes()))
+
+
+class LiveRelayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        template = SCRIPT.with_name("custody-trial.yml.in").read_text(encoding="utf-8")
+        code = template.split('<<\'PY_CUSTODY_RELAY\'\n', 1)[1]
+        code = dedent(code.split("\n          PY_CUSTODY_RELAY\n", 1)[0])
+        cls.relay = ModuleType("inert_relay")
+        exec(compile(code, "custody-trial.yml.in relay", "exec"), cls.relay.__dict__)
+
+    def test_strict_line_rejects_partial_duplicate_wrong_identity_and_hash(self):
+        relay = self.relay
+        identity = (SHA, 1701, 1)
+        offer = lab.offer(*identity, "b" * 32)
+        line = relay.line("OFFER", offer, *identity)
+        self.assertEqual(relay.extract(line, "OFFER", *identity), offer)
+        envelope = line.split()
+        envelope[2] = b"0" * 64
+        for rejected in (line[:-1], line[:-9] + b"\n", line + line, b" ".join(envelope) + b"\n",
+                         b"x" * (relay.MAX_LINE + 1)):
+            with self.subTest(rejected=rejected[:35]), self.assertRaises(lab.Closed):
+                relay.extract(rejected, "OFFER", *identity)
+        with self.assertRaises(lab.Closed):
+            relay.extract(line, "OFFER", SHA, 1702, 1)
+        with self.assertRaises(lab.Closed):
+            relay.line("OFFER", offer | {"attempt": True}, *identity)
+
+    def test_http_failure_or_full_signed_body_with_wrong_length_never_passes_or_retries(self):
+        relay = self.relay
+        response = SimpleNamespace(status=200, url=lab.STATE_API, headers=Message())
+        plausible = lab.wire({"event": lab.ready(SHA), "signature": "fixture"})
+        response.headers["Content-Length"] = str(len(plausible) + 1)
+        for failure in (None, IncompleteRead(b"partial", 40), OSError("read failed")):
+            with self.subTest(failure=type(failure).__name__), patch.object(relay, "build_opener") as build:
+                opening = build.return_value.open
+                scope = opening.return_value.__enter__.return_value
+                scope.status, scope.url, scope.headers = response.status, response.url, response.headers
+                scope.read.return_value = plausible
+                scope.read.side_effect = failure
+                with patch.object(lab, "verify") as verify:
+                    with self.assertRaises((lab.Closed, IncompleteRead, OSError)):
+                        relay.ledger("fixture-key", "fixture-read-token")
+                    verify.assert_not_called()
+                opening.assert_called_once()
+                scope.read.assert_called_once()
+
+    def test_two_lines_one_effect_signed_ack_and_new_process_phase(self):
+        relay = self.relay
+        identity = SHA, 1701, 1
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key = root / "offline-test-only"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                           check=True, capture_output=True)
+            pin = key.with_suffix(".pub").read_text(encoding="ascii")
+            folder = root / "worker"
+            raw_log = io.BytesIO()
+            event = lab.ready(SHA)
+
+            def read_signed():
+                return lab.verify(pin, lab.sign(key, event))
+
+            with patch.object(relay.sys, "stdout", SimpleNamespace(buffer=raw_log)):
+                relay.runner("offer", folder, identity, read_signed)
+                offer = relay.extract(raw_log.getvalue(), "OFFER", *identity)
+                event = lab.exposure(lab.ready(SHA), offer)
+                relay.runner("send", folder, identity, read_signed)
+                with patch.object(lab, "initialize", wraps=lab.initialize) as initialize:
+                    relay.runner("replacement", folder, identity, read_signed)
+                    scratch, state, *_ = initialize.call_args.args
+                    self.assertNotEqual(scratch, folder)
+                    self.assertEqual(state["state"], "EXPOSED")
+                    self.assertFalse(scratch.exists())
+                self.assertEqual(len(list(root.rglob("effect.json"))), 1)
+                relay.runner("result", folder, identity, read_signed)
+                with self.assertRaises(FileExistsError):
+                    relay.runner("result", folder, identity, read_signed)
+                with self.assertRaises(lab.Closed):
+                    relay.runner("send", folder, identity, read_signed)
+
+            records = raw_log.getvalue().splitlines(keepends=True)
+            self.assertEqual(len(records), 2)
+            result = relay.extract(records[1], "RESULT", *identity)
+            event = relay.log_ack(event, result)
+            self.assertEqual(lab.result_original(event["result"], offer),
+                             (folder / "effect.json").read_bytes())
+            self.assertEqual(lab.digest(lab.wire(result)), event["result_sha256"])
+            self.assertEqual(event["offer_sha256"], lab.digest(lab.wire(offer)))
+            forged_digest = event | {"result_sha256": "0" * 64}
+            with self.assertRaises(lab.Closed):
+                relay.runner("ack", folder, identity,
+                             lambda: lab.verify(pin, lab.sign(key, forged_digest)))
+            ledger = root / "state.json"
+            lab.exclusive(ledger, lab.sign(key, event))
+            display = io.StringIO()
+            with redirect_stdout(display):
+                relay.runner("ack", folder, identity, lambda: lab.verify(pin, lab.read(ledger)))
+            self.assertEqual(display.getvalue(), "ACK_VERIFIED\n")
 
 
 if __name__ == "__main__":
