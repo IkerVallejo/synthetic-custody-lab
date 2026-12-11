@@ -1,0 +1,330 @@
+# PLANTILLA INERTE. Prohibido usar este canal de logs fuera del laboratorio.
+# Sólo ficción. Cero artefactos, caché, reintentos y secretos en logs.
+# Prueba offline: PYTHONPATH=lab python3 -B -m unittest -v test_custody.LiveRelayTests
+#
+# RUNBOOK. El propietario prepara el objeto de activación en un checkout
+# separado, limpio y detached. Estos comandos son para otra autorización.
+# BASE es el SHA completo del ajuste inerte revisado y DIR un temporal fuera
+# del runner. KEY apunta a la clave Ed25519 efímera que custodia el operador.
+#
+#   git switch --detach "$BASE"
+#   test -z "$(git status --porcelain)"
+#   mkdir -p .github/workflows
+#   PYTHONPATH=lab python3 -B - "$BASE" "$KEY.pub" <<'PY'
+#   import sys
+#   from pathlib import Path
+#   import custody
+#   sha, public = sys.argv[1:]
+#   assert custody.hex_id(sha, 40)
+#   pin = custody.public_key(Path(public).read_text(encoding="ascii"))
+#   template = Path("lab/custody-trial.yml.in").read_text(encoding="utf-8")
+#   template = template.replace("\n      CUSTODIAN_PUBLIC_KEY: '__FUTURE_REVIEW_REQUIRED__'",
+#                               f"\n      CUSTODIAN_PUBLIC_KEY: '{pin}'", 1)
+#   template = template.replace("\n      REVIEWED_BASE_SHA: '__REVIEWED_BASE_REQUIRED__'",
+#                               f"\n      REVIEWED_BASE_SHA: '{sha}'", 1)
+#   assert "\n      CUSTODIAN_PUBLIC_KEY: '" + pin + "'" in template
+#   assert "\n      REVIEWED_BASE_SHA: '" + sha + "'" in template
+#   with Path(".github/workflows/custody-trial.yml").open("x", encoding="utf-8") as dest:
+#       dest.write(template)
+#   PY
+#   git add -- .github/workflows/custody-trial.yml
+#   git commit -m 'Prepare separately approved synthetic custody activation'
+#   ACTIVATION=$(git rev-parse HEAD)
+#   test "$(git rev-parse HEAD^)" = "$BASE"
+#   test "$(git diff-tree --no-commit-id --name-status -r HEAD)" = "$(printf 'A\t.github/workflows/custody-trial.yml')"
+#   python3 -B lab/custody.py ready --sha "$ACTIVATION" --key "$KEY" --out "$DIR/ready.json"
+#   sed -n "/cat >.*<<'PY_CUSTODY_RELAY'$/,/^          PY_CUSTODY_RELAY$/p" lab/custody-trial.yml.in \
+#     | sed '1d;$d;s/^          //' > "$DIR/relay.py"
+#   test -s "$DIR/relay.py"
+#
+# Los comandos anteriores no mueven trial. Revisar el SHA de activación y la
+# huella de la clave pública. El custodio inicializa por separado journal/state.json
+# en custody-ledger con READY firmado, conserva el SHA de blob leído y confirma
+# exclusividad de escritura. Si se pierde el SHA o hay rollback, cerrar sin
+# reinicializar. La clave privada permanece fuera del job y del repo. Sólo
+# bajo otra autorización el propietario impulsa el SHA exacto una vez a trial.
+#
+# 0-6 min desde el paso de oferta. Verificar repo, SHA, trial, actor, push, run
+# ID e intento 1 en Actions. Desde el log en directo del paso "Emitir oferta
+# sintética", guardar exclusivamente la línea CUSTODY_LAB_V1 OFFER completa,
+# incluida su terminación de línea. No copiar prefijos de la UI ni credenciales.
+# Una línea duplicada, truncada, inesperada o con digest inválido cierra el caso.
+#   PYTHONPATH=lab python3 -B "$DIR/relay.py" extract OFFER "$ACTIVATION" "$RUN_ID" 1 "$DIR/offer.json" < "$DIR/offer.line"
+#   python3 -B lab/custody.py expose --key "$KEY" --state "$DIR/ready.json" --input "$DIR/offer.json" --out "$DIR/exposed.json"
+# Escribir journal/state.json una sola vez con el SHA del blob READY
+# (campo sha de update_file del conector, rama custody-ledger, path
+# journal/state.json y content en base64 del JSON íntegro). EXPOSED incluye todos los
+# campos de la oferta y su digest. Releer y retener bytes y nuevo SHA de blob.
+# Un 409 o una respuesta dudosa nunca se rebasa ni reintenta, aunque el estado
+# persistido pueda releerse para esclarecer qué ocurrió.
+#
+# Antes del min 15. El job produce un único efecto ficticio. Un proceso en
+# scratch nuevo verifica EXPOSED y no reemite. Desde el paso "Emitir resultado
+# sintético", guardar exclusivamente la línea CUSTODY_LAB_V1 RESULT completa
+# del mismo run. Leer un log incompleto no autoriza ninguna escritura.
+#   PYTHONPATH=lab python3 -B "$DIR/relay.py" extract RESULT "$ACTIVATION" "$RUN_ID" 1 "$DIR/result.json" < "$DIR/result.line"
+#   PYTHONPATH=lab python3 -B "$DIR/relay.py" sign-ack "$KEY" "$DIR/exposed.json" "$DIR/result.json" "$DIR/ack.json"
+# Actualizar el MISMO journal/state.json con un único CAS sobre el SHA del blob
+# EXPOSED. El ACK firma la oferta, el recibo y los bytes literales del original
+# en base64, además de sus digests. Releer el blob. No dar por aceptado el job
+# hasta observar ACK_VERIFIED. Cualquier pérdida o duda deja UNKNOWN/UNCONFIRMED
+# y conserva el último diario. No reemitir, reejecutar ni abrir otro job.
+#
+# GitHub documenta logs en directo:
+# https://github.blog/changelog/2024-04-30-github-actions-ui-improvements/
+# Los logs públicos son transporte temporal. La firma de la clave fijada y la
+# escritura externa autorizada delimitan el ACK. No usar la autoría declarada
+# de un commit ni la identidad dentro de un JSON como autenticación.
+name: Custodia sintética de una operación
+
+on:
+  push:
+    branches:
+      - trial
+    paths:
+      - .github/workflows/custody-trial.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-custody-lab-once
+  cancel-in-progress: false
+
+jobs:
+  custody:
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'IkerVallejo/synthetic-custody-lab' &&
+      github.repository_id == '1493044443' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/trial' &&
+      github.ref_protected == true &&
+      github.actor_id == '216420263' &&
+      github.triggering_actor == 'IkerVallejo' &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.after == github.sha &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CUSTODIAN_PUBLIC_KEY: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHE60NsfycL93RYbjcNGXacixdYe99w5BDSHTT/z4nuZ'
+      REVIEWED_BASE_SHA: '8a44aa16d9a2803e564ac3fc1dc46a9cf04127f2'
+      PYTHONPATH: lab
+    steps:
+      - name: Checkout público del objeto exacto
+        shell: bash
+        env:
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEWED_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$PUSH_BEFORE" = "$REVIEWED_BASE_SHA"
+          git init -q .
+          git -c credential.helper= fetch -q --depth=2 --no-tags https://github.com/IkerVallejo/synthetic-custody-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $REVIEWED_BASE_SHA"
+          test "$(git diff-tree --no-commit-id --name-status -r HEAD)" = "$(printf 'A\t.github/workflows/custody-trial.yml')"
+
+      - name: Preparar puente acotado de logs
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/relay.py" <<'PY_CUSTODY_RELAY'
+          import argparse
+          import base64
+          from http.client import HTTPException
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from urllib.request import Request, build_opener
+
+          import custody as lab
+
+          MAX_LINE = 3000
+          LINE = re.compile(rb"CUSTODY_LAB_V1 (OFFER|RESULT) ([0-9a-f]{64}) ([A-Za-z0-9+/]+={0,2})\n")
+
+
+          def checked(kind, value, sha, run, attempt):
+              request = lab.offer(sha, run, attempt, value["nonce"])
+              fields = {key: value[key] for key in request}
+              lab.require(lab.wire(fields) == lab.wire(request), "log identity mismatch")
+              if kind == "OFFER":
+                  lab.require(lab.wire(value) == lab.wire(request), "unexpected offer fields")
+              else:
+                  lab.result_original(value, request)
+              return lab.wire(value)
+
+
+          def line(kind, value, sha, run, attempt):
+              raw = checked(kind, value, sha, run, attempt)
+              text = b" ".join((b"CUSTODY_LAB_V1", kind.encode(), lab.digest(raw).encode(),
+                                base64.b64encode(raw))) + b"\n"
+              lab.require(len(text) <= MAX_LINE, "log record too large")
+              return text
+
+
+          def extract(raw, kind, sha, run, attempt):
+              lab.require(len(raw) <= MAX_LINE, "log record too large")
+              match = LINE.fullmatch(raw)
+              lab.require(match is not None, "one complete log line required")
+              decoded = base64.b64decode(match[3], validate=True)
+              lab.require(lab.digest(decoded).encode() == match[2], "log digest mismatch")
+              parsed = lab.parse(decoded)
+              lab.require(line(kind, parsed, sha, run, attempt) == raw, "log kind or digest mismatch")
+              return parsed
+
+
+          def log_ack(exposed, result):
+              request = lab.bound_offer(exposed)
+              raw = checked("RESULT", result, request["sha"], request["run"], request["attempt"])
+              return exposed | dict(state="ACK", channel="synthetic-log/v1", result=result,
+                                    result_sha256=lab.digest(raw),
+                                    original_sha256=result["original_sha256"])
+
+
+          def ledger(pin, token):
+              lab.require(bool(token), "read-only job token required")
+              request = Request(lab.STATE_API, headers={
+                  "Accept": "application/vnd.github.raw+json", "Authorization": "Bearer " + token,
+                  "User-Agent": lab.NAMESPACE, "Cache-Control": "no-cache",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              with build_opener(lab.NoRedirect()).open(request, timeout=5) as response:
+                  lab.require(response.status == 200 and response.url == lab.STATE_API,
+                              "GitHub journal read failed")
+                  lengths = response.headers.get_all("Content-Length", [])
+                  encodings = response.headers.get_all("Content-Encoding", [])
+                  transfer = response.headers.get_all("Transfer-Encoding", [])
+                  fixed = len(lengths) == 1 and lengths[0].isdigit() and not transfer
+                  chunked = not lengths and transfer == ["chunked"]
+                  lab.require((fixed or chunked) and encodings in ([], ["identity"]),
+                              "invalid journal HTTP framing")
+                  raw = response.read(lab.ENTRY_LIMIT + 1)
+                  lab.require(0 < len(raw) <= lab.ENTRY_LIMIT and
+                              (chunked or len(raw) == int(lengths[0])), "incomplete journal HTTP body")
+              return lab.verify(pin, lab.parse(raw))
+
+
+          def emit_once(folder, kind, value, identity):
+              raw = line(kind, value, *identity)
+              lab.exclusive(folder / (kind.lower() + "-logged.json"), {"sha256": lab.digest(raw)})
+              sys.stdout.buffer.write(raw)
+              sys.stdout.buffer.flush()
+
+
+          def replacement(parent, current, expected, identity):
+              lab.require(lab.wire(current) == lab.wire(expected), "expected the signed EXPOSED before result emission")
+              with tempfile.TemporaryDirectory(dir=parent, prefix="replacement-") as directory:
+                  fresh = Path(directory) / "worker"
+                  try:
+                      lab.initialize(fresh, current, *identity)
+                  except lab.Closed as error:
+                      lab.require(str(error) == "reservation already consumed or seed differs"
+                                  and not fresh.exists(), "replacement did not stop cleanly")
+                      return
+                  raise lab.Closed("replacement accepted a consumed reservation")
+
+
+          def runner(phase, folder, identity, read_state):
+              sha, _, _ = identity
+              ready = lab.ready(sha)
+              if phase == "offer":
+                  lab.initialize(folder, read_state(), *identity)
+                  emit_once(folder, "OFFER", lab.read(folder / lab.OFFER), identity)
+                  return
+              offer = lab.read(folder / lab.OFFER)
+              checked("OFFER", offer, *identity)
+              exposed = lab.exposure(ready, offer)
+              started = lab.read(folder / "clock.json")["started"]
+              if phase == "send":
+                  lab.require(not (folder / "spent.json").exists(), "send already attempted")
+                  lab.wait_state(read_state, previous=ready, wanted=lambda state: lab.wire(state) == lab.wire(exposed),
+                                 deadline=started + 6 * 60)
+                  lab.write_effect(folder, offer, exposed)
+              elif phase == "replacement":
+                  replacement(folder.parent, read_state(), exposed, identity)
+              else:
+                  result = lab.read(folder / lab.RESULT)
+                  expected = log_ack(exposed, result)
+                  if phase == "result":
+                      emit_once(folder, "RESULT", result, identity)
+                  else:
+                      lab.wait_state(read_state, previous=exposed, wanted=lambda state: lab.wire(state) == lab.wire(expected),
+                                     deadline=started + 15 * 60)
+                      print("ACK_VERIFIED")
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              commands = parser.add_subparsers(dest="command", required=True)
+              command = commands.add_parser("extract")
+              command.add_argument("kind", choices=("OFFER", "RESULT"))
+              command.add_argument("sha")
+              command.add_argument("run", type=int)
+              command.add_argument("attempt", type=int)
+              command.add_argument("out", type=Path)
+              command = commands.add_parser("sign-ack")
+              for item in ("key", "state", "result", "out"):
+                  command.add_argument(item, type=Path)
+              command = commands.add_parser("worker")
+              command.add_argument("phase", choices=("offer", "send", "replacement", "result", "ack"))
+              command.add_argument("folder", type=Path)
+              args = parser.parse_args()
+              try:
+                  if args.command == "extract":
+                      value = extract(sys.stdin.buffer.read(MAX_LINE + 1), args.kind,
+                                      args.sha, args.run, args.attempt)
+                      lab.exclusive(args.out, value)
+                  elif args.command == "sign-ack":
+                      pin = args.key.with_name(args.key.name + ".pub").read_text(encoding="ascii")
+                      exposed = lab.verify(pin, lab.read(args.state))
+                      lab.exclusive(args.out, lab.sign(args.key, log_ack(exposed, lab.read(args.result))))
+                  else:
+                      identity = lab.job_identity()
+                      pin = lab.public_key(os.environ["CUSTODIAN_PUBLIC_KEY"])
+                      runner(args.phase, args.folder, identity,
+                             lambda: ledger(pin, os.environ["GH_READ_TOKEN"]))
+              except (OSError, ValueError, TypeError, KeyError, HTTPException, subprocess.SubprocessError):
+                  print("UNKNOWN/UNCONFIRMED. No reejecutar. Consultar el diario externo.", file=sys.stderr)
+                  return 2
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY_CUSTODY_RELAY
+
+      - name: Emitir oferta sintética
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: python3 -B "$RUNNER_TEMP/relay.py" worker offer "$RUNNER_TEMP/custody-play"
+
+      - name: Esperar exposición y producir un único efecto ficticio
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: python3 -B "$RUNNER_TEMP/relay.py" worker send "$RUNNER_TEMP/custody-play"
+
+      - name: Comprobar reemplazo tras el único efecto y antes del ACK
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: python3 -B "$RUNNER_TEMP/relay.py" worker replacement "$RUNNER_TEMP/custody-play"
+
+      - name: Emitir resultado sintético
+        run: python3 -B "$RUNNER_TEMP/relay.py" worker result "$RUNNER_TEMP/custody-play"
+
+      - name: Verificar ACK durable del custodio
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: python3 -B "$RUNNER_TEMP/relay.py" worker ack "$RUNNER_TEMP/custody-play"
+
+      - name: Conservar resultado incierto ante fallo
+        if: ${{ failure() || cancelled() }}
+        run: printf '%s\n' 'UNKNOWN/UNCONFIRMED. No reejecutar. Consultar el diario externo.'
