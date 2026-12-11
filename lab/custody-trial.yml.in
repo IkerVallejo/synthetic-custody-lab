@@ -1,0 +1,162 @@
+# PLANTILLA INERTE. Fuerza la revisión y una autorización futura separada.
+# Ensayo público: sólo registros inventados. Ningún secreto, log de originales,
+# endpoint de terceros, caché ni reinicio del job. Usar Python 3, Git y OpenSSH
+# ya instalados. Pruebas offline: python3 -B -m unittest discover -s lab
+#
+# RUNBOOK DEL CUSTODIO, fuera del runner, desde el chat con conector GitHub
+# y terminal cloud de confianza. Nadie entrega al job la clave ni el conector.
+#
+# Antes de la ventana:
+# 1. Confirmar repo/actor, permisos efectivos, trial protegido, GitHub-hosted
+#    Linux estándar sin cobro y acceso del conector para leer los artefactos y
+#    actualizar una ref. Verificar los pins y que no hay otro disparador.
+# 2. En un directorio temporal fuera del job, generar una clave Ed25519
+#    exclusiva de ficción: ssh-keygen -q -t ed25519 -N '' -f <dir>/signer
+#    Insertar sólo signer.pub en CUSTODIAN_PUBLIC_KEY. Nunca publicar signer.
+#    Someter a revisión el commit de activación que añade este YAML una sola
+#    vez a .github/workflows/custody-trial.yml, hijo del código ensayado.
+#    Retener el SHA completo y la huella de la clave pública aprobada.
+# 3. Sólo bajo autorización futura, preparar la ref separada custody-ledger
+#    fuera del job, con un único journal/state.json firmado:
+#      python3 -B lab/custody.py ready --sha <SHA> --key <signer> --out ready.json
+#    Confirmar y retener su OID por relectura independiente. No permitir que
+#    otros escritores puedan restablecer el diario durante el ensayo. La clave
+#    es de un solo ensayo y el custodio conserva su último OID fuera del job.
+#    Un reset, borrado o pérdida del OID es un cierre, incluso si se ve READY.
+# 4. Sólo el propietario, con otra autorización explícita, publica una vez
+#    exactamente ese objeto en trial. Este expediente no autoriza ese push.
+#
+# Durante la ventana, medir desde Prepare. El corte del job es 18 min.
+# 5. Minutos 0-6: el custodio lee run ID, head SHA, actor, intento 1, repo, ref,
+#    evento push y job desde Actions. Buscar custody-offer-<run>-1 antes del
+#    fin del job. Leer ID, tamaño, SHA-256 y ZIP del artefacto con el conector.
+#    Nunca guardar headers ni tokens. Verificar y extraer un solo miembro:
+#      python3 -B lab/custody.py unpack <offer.zip> offer.json <hashZIP> offer.json
+#    Comparar la oferta con la metadata del run y el SHA aprobado.
+#      python3 -B lab/custody.py expose --key <signer> --state ready.json --input offer.json --out exposed.json
+#    Reservar y autorizar ordinal 1 en la misma transición READY -> EXPOSED.
+#    Publicar EXPOSED y offer.json en un único commit de padre exacto, empleando
+#    create_tree (sobre el árbol previo), create_commit y update_ref sobre
+#    custody-ledger con expected_sha igual al padre y force=false. Releer ref y
+#    bytes antes de darlo por aplicado. Dos hijos del mismo padre no pueden
+#    avanzar la misma ref por fast-forward. Ante conflicto, no rebasar ni repetir.
+# 6. Minutos 6-15 (o en cuanto aparezca): leer custody-result-<run>-1 del mismo
+#    run, cotejar ID, tamaño y digest. Máximo 2 MiB por ZIP y 4 MiB acumulados.
+#      python3 -B lab/custody.py unpack <result.zip> result.json <hashZIP> result.json
+#      python3 -B lab/custody.py ack --key <signer> --state exposed.json --input result.json --artifact-id <ID> --artifact-sha256 <hashZIP> --out ack.json
+#    El ACK valida y liga el original literal, cuyo base64 se conserva sin
+#    reserializarlo. Publicar journal/result.json y journal/state.json (ACK)
+#    juntos por el mismo CAS, ahora con padre EXPOSED. Confirmar por relectura
+#    remota el OID y ambos blobs. No registrar el nombre del escritor en JSON
+#    como prueba. El worker exige la firma de la clave fijada y todos los binds.
+# 7. Antes de cerrar, leer el resultado ACK_VERIFIED del mismo run. Si falta
+#    prueba de autorización o ACK, hay timeout, reset o respuesta ambigua,
+#    registrar UNKNOWN/UNCONFIRMED fuera del job y conservar cualquier EXPOSED
+#    y evidencia disponible. Si hubo ACK durable y el worker no lo observó,
+#    conservarlo y mantener incierto el resultado del job. Nunca recrear la
+#    reserva, reanudar, volver a enviar, reejecutar ni abrir otro job.
+#    Eliminar la clave privada de ficción al cierre según la política del
+#    custodio. Conservar su clave pública, OIDs y recibo firmado en el diario.
+#
+# GitHub documenta artefactos disponibles justo tras el upload. Sigue pendiente
+# confirmar su lectura/digest en este repo durante un job y probar el flujo
+# remoto con un custodio real. Los artefactos (1 día) son un canal transitorio.
+# Excedentes, 403, descargas parciales y errores del servicio cierran el ensayo.
+# El action de artefactos puede reintentar transporte internamente. El protocolo
+# no hace reintentos del job, del efecto, del CAS ni del upload como paso.
+# Si la autorización excluye también reintentos internos de artefactos, queda
+# bloqueada la activación hasta contar con un canal soportado que los desactive.
+# El piloto modela un proceso determinista revisado; no califica un binario
+# hostil ni la restauración manual de un disco/snapshot del worker.
+name: Custodia sintética de una operación
+
+on:
+  push:
+    branches:
+      - trial
+    paths:
+      - .github/workflows/custody-trial.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-custody-lab-once
+  cancel-in-progress: false
+
+jobs:
+  custody:
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'IkerVallejo/synthetic-custody-lab' &&
+      github.repository_id == '1493044443' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/trial' &&
+      github.ref_protected == true &&
+      github.actor_id == '216420263' &&
+      github.triggering_actor == 'IkerVallejo' &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.after == github.sha &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CUSTODIAN_PUBLIC_KEY: '__FUTURE_REVIEW_REQUIRED__'
+    steps:
+      - name: Checkout público del objeto exacto
+        shell: bash
+        env:
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 --no-tags https://github.com/IkerVallejo/synthetic-custody-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Consultar semilla firmada y producir oferta única
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: python3 -B lab/custody.py worker prepare "$RUNNER_TEMP/custody-play"
+
+      - name: Publicar oferta sintética
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: custody-offer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/custody-play/offer.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: false
+
+      - name: Consultar exposición firmada y producir un único efecto ficticio
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: python3 -B lab/custody.py worker send "$RUNNER_TEMP/custody-play"
+
+      - name: Publicar original sintético y digest
+        id: result
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: custody-result-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/custody-play/result.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: false
+
+      - name: Verificar ACK durable del custodio
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.result.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.result.outputs.artifact-digest }}
+        run: >-
+          python3 -B lab/custody.py worker ack "$RUNNER_TEMP/custody-play"
+          --artifact-id "$ARTIFACT_ID" --artifact-sha256 "$ARTIFACT_DIGEST"
+
+      - name: Conservar resultado incierto ante fallo
+        if: ${{ failure() || cancelled() }}
+        run: printf '%s\n' 'UNKNOWN/UNCONFIRMED. No reejecutar. Consultar el diario externo.'
